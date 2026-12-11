@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; connect-src https://www.api-couleur-tempo.fr https://open-dpe.fr https://archive-api.open-meteo.com https://geocoding-api.open-meteo.com; base-uri 'none'; form-action 'none'">
+<meta name="description" content="Analysez votre consommation électrique Linky à partir des exports CSV EDF ou Enedis, sans envoyer vos relevés.">
+<title>Ma conso Linky</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23257de0'/%3E%3Cpath d='M18 4 8 18h7l-2 10 11-15h-7z' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <h1>Ma conso Linky</h1>
+  <p class="muted">Vos relevés restent dans votre navigateur, ils ne sont envoyés nulle part.</p>
+</div></header>
+<main class="wrap">
+  <div id="errors" class="errors" role="alert" hidden></div>
+
+  <section id="home">
+    <label class="drop">
+      <input type="file" accept=".csv,text/csv,text/plain" multiple>
+      <strong>Déposez votre export EDF ici</strong>
+      <span>ou cliquez pour choisir un ou plusieurs fichiers CSV</span>
+    </label>
+    <p class="center"><button id="demo" class="link" type="button">Voir un exemple avec des données fictives</button></p>
+    <div class="card">
+      <h2>Où trouver le fichier ?</h2>
+      <ol>
+        <li>Connectez-vous à votre espace client EDF.</li>
+        <li>Ouvrez la rubrique de suivi de consommation (« Ma conso »).</li>
+        <li>Téléchargez vos relevés d’index au format CSV.</li>
+      </ol>
+      <p class="muted">Les fichiers EDF de consommation quotidienne et de puissances à la demi-heure sont aussi acceptés, ainsi que les CSV Enedis « Horodate;Valeur ». Vous pouvez en déposer plusieurs : ils se complètent.</p>
+    </div>
+  </section>
+
+  <section id="dash" hidden>
+    <p id="demoBanner" class="banner" hidden>Exemple : toutes ces données sont fictives.</p>
+    <div class="bar">
+      <span>Relevés : <b id="period"></b></span>
+      <span class="sp"></span>
+      <label class="btn"><input type="file" accept=".csv,text/csv,text/plain" multiple>Ajouter un fichier</label>
+      <button id="reset" class="btn" type="button">Effacer mes données</button>
+    </div>
+    <fieldset class="bar prices"><legend>Prix du kWh TTC, en €</legend>
+      <label>Option <select id="option"><option value="">Automatique</option><option value="base">Base</option><option value="hphc">Heures creuses</option><option value="tempo">Tempo</option></select></label>
+      <label>Puissance <select id="kva"></select></label>
+      <label id="hcWrap" hidden>Plage heures creuses <input id="hcHours" type="text" size="12" placeholder="22h-6h"></label>
+      <span id="optionNote" class="muted" hidden>Option choisie impossible à calculer avec ces fichiers : il faut l’export des index.</span>
+      <label>Heures pleines <input id="p_hp" type="number" step="0.0001" min="0"></label>
+      <label>Heures creuses <input id="p_hc" type="number" step="0.0001" min="0"></label>
+      <label>Option Base <input id="p_base" type="number" step="0.0001" min="0"></label>
+      <span id="tarifInfo" class="muted"></span><button id="tarifReset" class="link" type="button" hidden>Revenir au tarif EDF</button>
+    </fieldset>
+    <div id="notes" class="muted"></div><p id="hourNote" class="muted"></p>
+
+    <div id="kpis" class="kpis"></div>
+    <div class="card"><h2>À retenir</h2><div id="insights"></div></div>
+    <div class="card"><h2>Mois par mois</h2><p class="muted">kWh par mois</p><div id="months"></div></div>
+    <div class="card" id="heatCard"><h2>Tous les mois</h2><p class="muted">kWh par mois, plus la couleur est marquée plus la consommation est élevée</p><div id="heat"></div></div>
+    <div class="card" id="yearsCard"><h2>Consommation par année</h2><p class="muted">kWh sur 12 mois, jusqu’au dernier relevé</p><div id="years"></div></div>
+    <div class="card" id="rollingCard"><h2>12 mois glissants</h2><p class="muted">kWh sur les 365 jours précédents. L’axe ne commence pas à zéro.</p><div id="rolling"></div></div>
+    <div class="card" id="splitCard"><h2>Heures pleines et heures creuses</h2><div id="split"></div></div>
+    <div class="card" id="calCard"><h2>Jour par jour</h2><div id="calendar"></div></div>
+    <div class="card" id="weekCard"><h2>Selon le jour de la semaine</h2><p class="muted">kWh par jour en moyenne, 12 derniers mois</p><div id="week"></div></div>
+    <div class="card" id="hoursCard"><h2>Selon l’heure</h2><p class="muted">kWh par heure</p><div id="hours"></div><h3>Heure par heure</h3><p class="muted">Une colonne par jour, mois ou jour de semaine, minuit en haut</p><div id="hourMap"></div></div>
+    <div class="card"><h2>Selon la température</h2><p class="muted">kWh par jour, un point = un jour. <span id="cityName"></span></p>
+      <form id="tempForm" class="bar">
+        <label>Commune <input id="city" type="text" autocomplete="off" placeholder="ex. Lyon"></label><button class="btn">Rechercher</button>
+        <span class="muted">Le nom saisi, la position et les dates sont envoyés à Open-Meteo, pas vos relevés.</span>
+      </form>
+      <div id="cities" class="pills"></div><p id="tempStatus" class="muted" aria-live="polite"></p>
+      <div id="temp"></div></div>
+    <div class="card"><h2>Les données</h2><div id="data"></div></div>
+  </section>
+</main>
+<footer class="wrap muted">Températures : <a href="https://open-meteo.com/">Open-Meteo</a>. Tarifs : <a href="https://open-dpe.fr/">open-dpe.fr</a>. Couleurs Tempo : <a href="https://www.api-couleur-tempo.fr/">api-couleur-tempo.fr</a>. Site indépendant, sans lien avec EDF ni Enedis.</footer>
+<script src="js/tarifs.js"></script><script src="js/core.js"></script><script src="js/charts.js"></script><script src="js/app.js"></script>
+</body>
+</html>

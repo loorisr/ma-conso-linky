@@ -1,0 +1,9 @@
+# Relevés personnels : ne jamais les publier
+*.csv
+*.CSV
+*.xlsx
+*.png
+# sauf les données fictives et les captures du README
+!exemples/*.csv
+!docs/captures/*.png
+node_modules/
