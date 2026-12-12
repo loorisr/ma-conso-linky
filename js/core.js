@@ -38,10 +38,76 @@
       if (head.some(h => /puissance atteinte/.test(h))) return parseEdfLoad(head, rows);
       if (head.includes('horodate') && head.includes('valeur')) return parseEnedis(head, rows, lines.slice(0, i), split);
       if (/date/.test(head[0]) && head.some(h => /consommation.*kwh/.test(h))) return parseDaily(head, rows);
+      if (head.some(h => /^date\b/.test(h)) && head.some(h => /^valeur/.test(h))) return parseEnedis(head, rows, lines.slice(0, i), split);   // export XLSX Enedis
     }
-    throw new Error('format non reconnu. Attendu : un export CSV EDF (index, conso quotidienne, puissances 30 min) ou Enedis (Horodate;Valeur).');
+    throw new Error('format non reconnu. Attendu : un export EDF (index, conso quotidienne, puissances 30 min) ou Enedis (CSV Horodate;Valeur, XLSX Date;Valeur).');
   }
   const ensure = (list, what) => { if (!list.length) throw new Error(`aucun${what} exploitable trouvé${what.endsWith('e') ? 'e' : ''} dans ce fichier.`); };
+
+  // ---------- XLSX (exports Enedis) ----------
+  // Un .xlsx est un zip de fichiers XML : on lit le répertoire central, on décompresse avec DecompressionStream
+  // et chaque feuille est convertie en lignes « a;b;c » pour passer par parse().
+  async function unzip(buf) {
+    const b = new Uint8Array(buf), v = new DataView(b.buffer, b.byteOffset, b.byteLength), out = {};
+    let e = b.length - 22;
+    while (e >= 0 && v.getUint32(e, true) !== 0x06054b50) e--;
+    if (e < 0) throw new Error('fichier XLSX illisible.');
+    let p = v.getUint32(e + 16, true);
+    for (let k = v.getUint16(e + 10, true); k > 0; k--) {
+      const method = v.getUint16(p + 10, true), size = v.getUint32(p + 20, true), nl = v.getUint16(p + 28, true);
+      const name = new TextDecoder().decode(b.subarray(p + 46, p + 46 + nl)), lh = v.getUint32(p + 42, true);
+      p += 46 + nl + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
+      if (!/\.xml$/.test(name)) continue;
+      const start = lh + 30 + v.getUint16(lh + 26, true) + v.getUint16(lh + 28, true), data = b.subarray(start, start + size);
+      out[name] = method === 0 ? data : new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    }
+    return name => out[name] && new TextDecoder().decode(out[name]);
+  }
+  const unxml = s => s.replace(/&(lt|gt|quot|apos|amp|#x?[0-9a-f]+);/gi, (_, e) => ({ lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' })[e] ?? String.fromCodePoint(+('0' + e.slice(1))));
+  const texts = x => unxml((x.match(/<t\b[^>]*>[^<]*<\/t>/g) || []).map(t => t.replace(/<[^>]+>/g, '')).join(''));
+  async function xlsxToCsv(buf) {
+    const file = await unzip(buf);
+    const strings = (file('xl/sharedStrings.xml') || '').match(/<si>[\s\S]*?<\/si>/g)?.map(texts) || [];
+    // Styles de date : formats 14-22 intégrés ou formats personnalisés contenant j/m/a.
+    const st = file('xl/styles.xml') || '', custom = {};
+    for (const m of st.matchAll(/<numFmt [^>]*numFmtId="(\d+)"[^>]*formatCode="([^"]*)"/g)) custom[m[1]] = /[dy]/i.test(m[2].replace(/\[[^\]]*\]|"[^"]*"/g, ''));
+    const xfs = (/<cellXfs[\s\S]*?<\/cellXfs>/.exec(st) || [''])[0].match(/<xf\b[^>]*>/g) || [];
+    const isDate = xfs.map(x => { const id = +(/numFmtId="(\d+)"/.exec(x) || [0, 0])[1]; return (id >= 14 && id <= 22) || !!custom[id]; });
+    const col = r => [...r.replace(/\d+$/, '')].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+    const csvs = [];
+    for (let i = 1; file(`xl/worksheets/sheet${i}.xml`); i++) {
+      const lines = [];
+      for (const [, row] of file(`xl/worksheets/sheet${i}.xml`).matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/g)) {
+        const cells = [];
+        for (const [, attrs, body] of row.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
+          const a = n => (new RegExp(`\\b${n}="([^"]*)"`).exec(attrs) || [])[1];
+          const v = /<v>([^<]*)<\/v>/.exec(body || ''); let x = '';
+          if (a('t') === 's' && v) x = strings[+v[1]] ?? '';
+          else if (a('t') === 'inlineStr') x = texts(body || '');
+          else if (v) {
+            x = unxml(v[1]);
+            if (!a('t') && isDate[+a('s') || 0]) {   // n° de série Excel -> date ISO (heure si non nulle)
+              const t = new Date(Math.round((+x - 25569) * 1440) * 60000).toISOString();
+              x = t.endsWith('T00:00:00.000Z') ? t.slice(0, 10) : t.slice(0, 10) + ' ' + t.slice(11, 16);
+            }
+          }
+          if (x !== '') cells[col(a('r') || 'A')] = x.replace(/[;\r\n]+/g, ' ');
+        }
+        if (cells.length) lines.push(Array.from(cells, c => c ?? '').join(';'));
+      }
+      csvs.push(lines.join('\n'));
+    }
+    if (!csvs.length) throw new Error('aucune feuille trouvée dans ce fichier XLSX.');
+    return csvs;
+  }
+  // Lit un fichier (CSV ou XLSX) : renvoie le résultat de parse() de la première feuille reconnue.
+  async function parseFile(buf) {
+    const b = new Uint8Array(buf);
+    if (b[0] !== 0x50 || b[1] !== 0x4b) return parse(decode(buf));   // pas « PK » : texte
+    let err;
+    for (const csv of await xlsxToCsv(buf)) { try { return parse(csv); } catch (e) { if (!err || /format non reconnu/.test(err.message)) err = e; } }
+    throw /format non reconnu/.test(err.message) ? new Error('format non reconnu. Attendu : un export XLSX Enedis (colonnes Date et Valeur).') : err;
+  }
 
   function parseIndex(head, rows) {
     const cols = head.map((h, i) => /index.*\(kwh\)/.test(h) ? [i, /pleine/.test(h) ? 'hp' : /creuse/.test(h) ? 'hc' : 'base'] : null).filter(Boolean);
@@ -74,7 +140,7 @@
     return loadFromPoints(pts, 30, true);
   }
   function parseEnedis(head, rows, meta, split) {
-    const h = head.indexOf('horodate'), c = head.indexOf('valeur');
+    const h = head.findIndex(x => /^(horo)?date\b/.test(x)), c = head.findIndex(x => /^valeur/.test(x));
     const pts = [];
     for (const r of rows) {
       const d = frDate(r[h]); const t = /[T ](\d{2}):(\d{2})/.exec(r[h]); const v = num(r[c]);
@@ -83,7 +149,7 @@
     ensure(pts, 'e mesure');
     const nDays = new Set(pts.map(p => p[0])).size;
     if (pts.length < nDays * 2) {                       // une valeur par jour : énergie en Wh
-      const unitKwh = meta.some(l => split(norm(l)).includes('kwh'));
+      const unitKwh = /kwh/.test(head[c]) || meta.some(l => split(norm(l)).includes('kwh'));
       return { kind: 'daily', days: pts.map(p => [p[0], unitKwh ? p[2] : p[2] / 1000]) };
     }
     const m = pts.map(p => toNum(p[0]) * 1440 + p[1]); const gaps = [];
@@ -338,5 +404,5 @@
     return { csv, temps };
   }
 
-  root.Linky = { parseHours, enrichFromHourly, toNum, toIso, isoWeekday, decode, parse, buildDaily, range, months, window365, years, rolling, weekdays, quantile, measured, cost, tariff, breakEven, fitHeating, demo };
+  root.Linky = { parseHours, enrichFromHourly, toNum, toIso, isoWeekday, decode, parse, parseFile, xlsxToCsv, buildDaily, range, months, window365, years, rolling, weekdays, quantile, measured, cost, tariff, breakEven, fitHeating, demo };
 })(globalThis);

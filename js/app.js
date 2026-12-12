@@ -37,7 +37,7 @@
   async function loadFiles(list) {
     const errors = [], added = [];
     for (const f of list) {
-      try { added.push({ name: f.name, ...L.parse(L.decode(await f.arrayBuffer())) }); }
+      try { added.push({ name: f.name, ...await L.parseFile(await f.arrayBuffer()) }); }
       catch (e) { errors.push(`${f.name} : ${e.message}`); }
     }
     if (added.length) {

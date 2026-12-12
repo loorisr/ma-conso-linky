@@ -1,6 +1,6 @@
 # Ma conso Linky
 
-Page web qui analyse la consommation électrique à partir des exports CSV EDF ou Enedis.
+Page web qui analyse la consommation électrique à partir des exports EDF (CSV) ou Enedis (CSV ou XLSX).
 Tout est calculé dans le navigateur : les relevés ne sont envoyés nulle part.
 
 **Page : https://loorisr.github.io/ma-conso-linky/**
@@ -25,9 +25,11 @@ Ouvrir la page et déposer son export. Depuis une copie locale : ouvrir `index.h
 
 Formats lus :
 - EDF : index (`mes-index-elec-.csv`), consommation quotidienne, puissances à la demi-heure ;
-- Enedis : CSV `Horodate;Valeur` (quotidien ou 30 min). Les fichiers XLSX ne sont pas lus.
+- Enedis : CSV `Horodate;Valeur` (quotidien ou 30 min) et XLSX `…_Export_energie_Consommation_….xlsx` (feuille `Date` / `Valeur (en kWh)`).
 
-Les trois formats EDF ont été vérifiés sur de vrais exports (index heures creuses et Tempo). Le format Enedis n'est testé que sur des fichiers reconstitués.
+Les trois formats EDF et l'export XLSX Enedis quotidien ont été vérifiés sur de vrais exports. Le CSV Enedis n'est testé que sur des fichiers reconstitués.
+
+Le XLSX est décompressé dans le navigateur (`DecompressionStream`, navigateurs de 2023 et plus), sans bibliothèque.
 
 ## Comment c'est calculé
 

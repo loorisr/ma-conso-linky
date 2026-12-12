@@ -19,9 +19,9 @@
 
   <section id="home">
     <label class="drop">
-      <input type="file" accept=".csv,text/csv,text/plain" multiple>
+      <input type="file" accept=".csv,.xlsx,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple>
       <strong>Déposez votre export EDF ici</strong>
-      <span>ou cliquez pour choisir un ou plusieurs fichiers CSV</span>
+      <span>ou cliquez pour choisir un ou plusieurs fichiers CSV ou XLSX</span>
     </label>
     <p class="center"><button id="demo" class="link" type="button">Voir un exemple avec des données fictives</button></p>
     <div class="card">
@@ -31,7 +31,7 @@
         <li>Ouvrez la rubrique de suivi de consommation (« Ma conso »).</li>
         <li>Téléchargez vos relevés d’index au format CSV.</li>
       </ol>
-      <p class="muted">Les fichiers EDF de consommation quotidienne et de puissances à la demi-heure sont aussi acceptés, ainsi que les CSV Enedis « Horodate;Valeur ». Vous pouvez en déposer plusieurs : ils se complètent.</p>
+      <p class="muted">Les fichiers EDF de consommation quotidienne et de puissances à la demi-heure sont aussi acceptés, ainsi que les exports Enedis (CSV « Horodate;Valeur » ou XLSX « Export_energie_Consommation »). Vous pouvez en déposer plusieurs : ils se complètent.</p>
     </div>
   </section>
 
@@ -40,7 +40,7 @@
     <div class="bar">
       <span>Relevés : <b id="period"></b></span>
       <span class="sp"></span>
-      <label class="btn"><input type="file" accept=".csv,text/csv,text/plain" multiple>Ajouter un fichier</label>
+      <label class="btn"><input type="file" accept=".csv,.xlsx,text/csv,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" multiple>Ajouter un fichier</label>
       <button id="reset" class="btn" type="button">Effacer mes données</button>
     </div>
     <fieldset class="bar prices"><legend>Prix du kWh TTC, en €</legend>

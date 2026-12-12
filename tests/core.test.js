@@ -85,3 +85,32 @@ test('les couleurs Tempo reconstituées ne font pas croire à un contrat Tempo',
   assert.equal(L.cost({ kwh: 10, hcShare: 0.4, reg, tempoByIndex: true }, p).detected, 'tempo');
   const c = L.cost({ kwh: 10, hcShare: 0.4, reg }, p); assert.equal(c.detected, 'hphc'); assert.equal(c.sure, false); assert.ok(c.avail.tempo);
 });
+
+// Petit zip construit à la main (deflate) pour simuler un export XLSX Enedis.
+function zip(files) {
+  const zlib = require('node:zlib'), loc = [], cen = []; let off = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const n = Buffer.from(name), d = zlib.deflateRawSync(Buffer.from(text)), h = Buffer.alloc(30), c = Buffer.alloc(46);
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(8, 8); h.writeUInt32LE(d.length, 18); h.writeUInt16LE(n.length, 26);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(8, 10); c.writeUInt32LE(d.length, 20); c.writeUInt16LE(n.length, 28); c.writeUInt32LE(off, 42);
+    loc.push(h, n, d); cen.push(c, n); off += 30 + n.length + d.length;
+  }
+  const e = Buffer.alloc(22), cd = Buffer.concat(cen);
+  e.writeUInt32LE(0x06054b50, 0); e.writeUInt16LE(cen.length / 2, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+  return Buffer.concat([...loc, cd, e]);
+}
+test('Enedis XLSX quotidien (kWh), dates en texte ou en n° de série', async () => {
+  const s = ['Compte Client', 'Date', 'Valeur (en kWh)', '01/01/2024', 'NA'].map(t => `<si><t>${t}</t></si>`).join('');
+  const rows = '<row r="1"><c r="B1" t="s"><v>0</v></c></row><row r="3"><c r="B3" t="s"><v>1</v></c><c r="C3" t="s"><v>2</v></c></row>'
+    + '<row r="4"><c r="B4" t="s"><v>3</v></c><c r="C4"><v>16.257</v></c></row>'
+    + '<row r="5"><c r="B5" s="1"><v>45293</v></c><c r="C5"><v>22.1</v></c></row>'
+    + '<row r="6"><c r="B6" s="1"><v>45294</v></c><c r="C6" t="s"><v>4</v></c></row>';
+  const f = await L.parseFile(zip({
+    'xl/worksheets/sheet1.xml': '<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Accueil</t></is></c></row></sheetData></worksheet>',
+    'xl/worksheets/sheet2.xml': `<worksheet><sheetData>${rows}</sheetData></worksheet>`,
+    'xl/sharedStrings.xml': `<sst>${s}</sst>`,
+    'xl/styles.xml': '<styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+  }));
+  assert.deepEqual(f, { kind: 'daily', days: [['2024-01-01', 16.257], ['2024-01-02', 22.1]] });
+  await assert.rejects(L.parseFile(zip({ 'xl/worksheets/sheet1.xml': '<worksheet/>' })), /format non reconnu/);
+});
