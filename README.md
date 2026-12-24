@@ -37,8 +37,9 @@ Le XLSX est décompressé dans le navigateur (`DecompressionStream`, navigateurs
 - Quand les relevés sont espacés, la consommation est répartie également entre les jours. Un mois calculé ainsi est marqué « estimé », ou masqué au-delà de 31 jours d'écart.
 - Les euros utilisent les prix saisis (par défaut le Tarif Bleu EDF), hors abonnement.
 - L'effet du froid vient d'une droite ajustée sur la consommation et la température du jour. C'est une estimation.
-
-- Avec le seul fichier 30 min, les heures creuses sont déduites de l'heure des mesures (plage réglable, 22h-6h par défaut), et les couleurs Tempo viennent du calendrier publié par api-couleur-tempo.fr.
+- Avec le seul fichier 30 min, les heures creuses sont déduites de l'heure des mesures (plage réglable à la minute, `22h30-6h30` ou `1h-7h, 12h-14h`, 22h-6h par défaut), et les couleurs Tempo viennent du calendrier publié par api-couleur-tempo.fr.
+- L'option souscrite est lue dans les colonnes de l'index. Sans index, la page ne la connaît pas : il faut la choisir dans la liste.
+- Les options Heures creuses et Tempo ne sont comparées que si la répartition est connue sur presque toute la période (90 % de la consommation, par tranches de 30 jours).
 
 ## Confidentialité
 
@@ -49,7 +50,7 @@ Le `.gitignore` exclut les CSV et images : ne pas les publier, ils révèlent le
 
 ## Tarifs
 
-La page lit `https://open-dpe.fr/api/v1/electricity.php?tarif=EDF_bleu`. Si c'est impossible, elle utilise la copie `js/tarifs.js`, à rafraîchir avec `./maj-tarifs.sh`.
+La page lit `https://open-dpe.fr/api/v1/electricity.php?tarif=EDF_bleu`. Si c'est impossible, elle utilise la copie `js/tarifs.js`, à rafraîchir avec `./maj-tarifs.sh`. Tous les prix du kWh, Tempo compris, peuvent être modifiés à la main.
 
 ## Données d'exemple
 
@@ -62,6 +63,8 @@ Le script lit les vraies températures de Lyon sur Open-Meteo pour que la consom
 ## Tests
 
     node --test tests/*.test.js
+
+Ils sont lancés par GitHub Actions à chaque push et pull request.
 
 ## Licence
 

@@ -112,11 +112,18 @@
   function parseIndex(head, rows) {
     const cols = head.map((h, i) => /index.*\(kwh\)/.test(h) ? [i, /pleine/.test(h) ? 'hp' : /creuse/.test(h) ? 'hc' : 'base'] : null).filter(Boolean);
     const colour = head.map(h => (/bleu|blanc|rouge/.exec(h) || [])[0]);   // Tempo
+    // Un fichier peut contenir les colonnes de plusieurs contrats, vides quand le contrat n'est pas en service :
+    // on ne garde que les contrats dont toutes les colonnes sont remplies.
+    const contracts = [cols.filter(([i]) => colour[i]), cols.filter(([i, k]) => !colour[i] && k !== 'base'), cols.filter(([i, k]) => !colour[i] && k === 'base')].filter(c => c.length);
     const readings = [];
     for (const r of rows) {
       const date = frDate(r[0]); if (!date) continue;
-      const v = {}; let ok = true;
-      for (const [i, k] of cols) { const x = num(r[i]); if (isNaN(x)) ok = false; else { v[k] = (v[k] || 0) + x; if (colour[i]) (v.reg = v.reg || {})[colour[i] + '_' + k] = x; } }
+      const v = {}; let ok = false;
+      for (const c of contracts) {
+        if (c.some(([i]) => isNaN(num(r[i])))) continue;
+        ok = true;
+        for (const [i, k] of c) { const x = num(r[i]); v[k] = (v[k] || 0) + x; if (colour[i]) (v.reg = v.reg || {})[colour[i] + '_' + k] = x; }
+      }
       if (ok) readings.push({ date, ...v });
     }
     ensure(readings, ' relevé');
@@ -129,6 +136,12 @@
     ensure(days, ' jour');
     return { kind: 'daily', days };
   }
+  // Unité donnée par l'en-tête de colonne, sinon par le préambule du fichier.
+  function unitOf(header, meta = [], split) {
+    const m = /\b(kwh|wh|kw|w)\b/.exec(header); if (m) return m[1];
+    for (const l of meta) { const c = split(norm(l)).find(x => /^(kwh|wh|kw|w)$/.test(x)); if (c) return c; }
+    return null;
+  }
   function parseEdfLoad(head, rows) {
     const c = head.findIndex(h => /puissance atteinte/.test(h));
     const pts = []; let cur = null;
@@ -137,69 +150,81 @@
       const t = /(\d{1,2}):(\d{2})/.exec(r[0]); const w = num(r[c]);
       if (cur && t && !isNaN(w)) pts.push([cur, (+t[1] * 60 + +t[2]) || 1440, w]);   // fin d'intervalle ; 00:00 = fin de la journée
     }
-    return loadFromPoints(pts, 30, true);
+    return loadFromPoints(pts, unitOf(head[c]));
   }
   function parseEnedis(head, rows, meta, split) {
     const h = head.findIndex(x => /^(horo)?date\b/.test(x)), c = head.findIndex(x => /^valeur/.test(x));
     const pts = [];
     for (const r of rows) {
-      const d = frDate(r[h]); const t = /[T ](\d{2}):(\d{2})/.exec(r[h]); const v = num(r[c]);
-      if (d && !isNaN(v)) pts.push([d, t ? +t[1] * 60 + +t[2] : 0, v]);
+      const d = frDate(r[h]); const t = /[T ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:([+-])(\d{2}):?(\d{2}))?/.exec(r[h]); const v = num(r[c]);
+      if (d && !isNaN(v)) pts.push([d, t ? +t[1] * 60 + +t[2] : 0, v, t && t[3] ? (t[3] + 1) * (+t[4] * 60 + +t[5]) : undefined]);
     }
     ensure(pts, 'e mesure');
-    const nDays = new Set(pts.map(p => p[0])).size;
+    const nDays = new Set(pts.map(p => p[0])).size, unit = unitOf(head[c], meta, split);
     if (pts.length < nDays * 2) {                       // une valeur par jour : énergie en Wh
-      const unitKwh = /kwh/.test(head[c]) || meta.some(l => split(norm(l)).includes('kwh'));
-      return { kind: 'daily', days: pts.map(p => [p[0], unitKwh ? p[2] : p[2] / 1000]) };
+      return { kind: 'daily', days: pts.map(p => [p[0], unit === 'kwh' ? p[2] : p[2] / 1000]) };
     }
-    const m = pts.map(p => toNum(p[0]) * 1440 + p[1]); const gaps = [];
-    for (let i = 1; i < m.length; i++) gaps.push(Math.abs(m[i] - m[i - 1]));
-    gaps.sort((a, b) => a - b);
-    return loadFromPoints(pts, gaps[gaps.length >> 1] || 30, true);   // horodate Enedis = fin de l'intervalle
+    return loadFromPoints(pts, unit);                   // horodate Enedis = fin de l'intervalle
   }
-  function loadFromPoints(pts, step, isEnd) {
-    const seen = new Map();
-    for (const [d, m, w] of pts) {
-      const abs = toNum(d) * 1440 + m - (isEnd ? step : 0);
-      seen.set(abs, w * step / 60000);
+  // L'heure de 2 h à 3 h existe deux fois le dernier dimanche d'octobre.
+  const isFallBack = n => { const t = new Date(n * DAY); return t.getUTCMonth() === 9 && t.getUTCDate() > 24 && t.getUTCDay() === 0; };
+  // pts : [date, minute de fin d'intervalle, valeur, décalage UTC en minutes s'il est connu]
+  // -> days : [[date, kWh]], slots : [[date, [kWh de chacune des 48 demi-heures]]]. Seuls les jours complets sont gardés.
+  function loadFromPoints(pts, unit) {
+    const seen = new Map();                             // les mesures en double sont ignorées, sauf au passage à l'heure d'hiver
+    for (const [d, m, v, off] of pts) {
+      const local = toNum(d) * 1440 + m, p = { local, at: local - (off || 0), v };
+      const twice = off === undefined && m >= 120 && m <= 180 && seen.has(p.at) && isFallBack(toNum(d));
+      seen.set(twice ? p.at + 'b' : p.at, p);
     }
-    const byDay = new Map(), hours = [];
-    for (const [abs, k] of seen) {
-      const n = Math.floor(abs / 1440), iso = toIso(n);
-      const e = byDay.get(iso) || { k: 0, n: 0 }; e.k += k; e.n++; byDay.set(iso, e);
-      hours.push([iso, Math.floor((abs - n * 1440) / 60), k]);
+    // Le pas peut changer en cours de fichier (60 puis 30 min) : c'est l'écart avec la mesure la plus proche.
+    const list = [...seen.values()].sort((a, b) => a.at - b.at), at = [...new Set(list.map(p => p.at))];
+    const gaps = at.slice(1).map((t, i) => t - at[i]), near = new Map(at.map((t, i) => [t, Math.min(gaps[i - 1] ?? Infinity, gaps[i] ?? Infinity)]));
+    const usual = [...gaps].sort((a, b) => a - b)[gaps.length >> 1] || 30;
+    const kwh = { kwh: v => v, wh: v => v / 1000, kw: (v, step) => v * step / 60 }[unit] || ((v, step) => v * step / 60000);
+    const byDay = new Map();
+    for (const p of list) {
+      const step = near.get(p.at) <= 60 ? near.get(p.at) : usual, k = kwh(p.v, step);
+      for (let t = p.local - step; t < p.local;) {
+        const n = Math.floor(t / 1440), len = Math.min(p.local - t, 30 - t % 30), i = Math.floor((t - n * 1440) / 30);
+        if (!byDay.has(n)) byDay.set(n, { k: 0, min: 0, slots: Array(48).fill(null) });
+        const e = byDay.get(n); e.k += k * len / step; e.min += len; e.slots[i] = (e.slots[i] || 0) + k * len / step;
+        t += len;
+      }
     }
-    const perDay = 1440 / step, days = [], full = new Set();
-    for (const [iso, e] of byDay) if (e.n >= perDay * 0.95) { days.push([iso, e.k]); full.add(iso); }
-    ensure(days, ' jour complet');
-    const agg = new Map();
-    for (const [iso, h, k] of hours) if (full.has(iso)) { const key = iso + '|' + h; agg.set(key, (agg.get(key) || 0) + k); }
-    return { kind: 'load', days, hourly: [...agg].map(([k, v]) => { const [d, h] = k.split('|'); return [d, +h, v]; }) };
+    const full = [...byDay].filter(([, e]) => e.min >= 1440 * 0.95).sort((a, b) => a[0] - b[0]);
+    ensure(full, ' jour complet');
+    return { kind: 'load', days: full.map(([n, e]) => [toIso(n), e.k]), slots: full.map(([n, e]) => [toIso(n), e.slots.map(k => k === null ? null : Math.round(k * 1e4) / 1e4)]) };
   }
 
   // ---------- Série journalière ----------
-  // Map n° de jour -> { kwh, hp, hc, gap }. gap = nb de jours entre les deux relevés ayant servi au calcul (1 = mesuré).
+  // Map n° de jour -> { kwh, hp, hc, gap, option }. gap = nb de jours entre les deux relevés ayant servi au calcul (1 = mesuré).
+  // option = contrat d'après les colonnes de l'index (absent sans index). slots = Map n° de jour -> 48 demi-heures.
   function buildDaily(files) {
-    const days = new Map(), warnings = [], hourly = new Map();
+    const days = new Map(), warnings = [], slots = new Map();
+    // Fichiers mémorisés par une ancienne version : une valeur par heure, partagée entre ses deux demi-heures.
+    for (const f of files) if (f.hourly) for (const [d, h, k] of f.hourly) { const n = toNum(d); if (!slots.has(n)) slots.set(n, Array(48).fill(null)); const v = slots.get(n); v[2 * h] = v[2 * h + 1] = k / 2; }
     for (const f of files) {
       if (f.days) for (const [d, k] of f.days) days.set(toNum(d), { kwh: k, gap: 1 });
-      if (f.hourly) for (const [d, h, k] of f.hourly) hourly.set(d + '|' + h, [d, h, k]);
+      if (f.slots) for (const [d, v] of f.slots) slots.set(toNum(d), v);
     }
     const tot = r => (r.hp || 0) + (r.hc || 0) + (r.base || 0);
     const regs = r => ['hp', 'hc', 'base'].filter(k => r[k] !== undefined);
+    const contract = r => [...regs(r), ...Object.keys(r.reg || {}).sort()].join();
     const byDate = new Map();
     for (const f of files) if (f.kind === 'index') for (const r of f.readings) (byDate.get(r.date) || byDate.set(r.date, []).get(r.date)).push(r);
     const list = [];
     for (const d of [...byDate.keys()].sort()) {
-      const rs = byDate.get(d).sort((a, b) => tot(b) - tot(a));
+      const rs = byDate.get(d).sort((a, b) => tot(b) - tot(a)), prev = list[list.length - 1];
+      const now = prev && rs.find(r => contract(r) === contract(prev)), next = now && rs.find(r => contract(r) !== contract(prev));
+      if (next) { list.push(now, next); continue; }      // changement de contrat le même jour : anciennes colonnes puis nouvelles
       list.push(rs[0]);                                  // changement de compteur le même jour : ancien index puis nouveau
       const low = rs[rs.length - 1];
       if (tot(rs[0]) - tot(low) > 200) list.push(low);
     }
     for (let i = 1; i < list.length; i++) {
       const a = list[i - 1], b = list[i], rs = regs(a);
-      if (rs.join() !== regs(b).join() || rs.some(k => b[k] < a[k])
-        || Object.keys(a.reg || {}).join() !== Object.keys(b.reg || {}).join() || Object.keys(a.reg || {}).some(k => b.reg[k] < a.reg[k])) {
+      if (contract(a) !== contract(b) || rs.some(k => b[k] < a[k]) || Object.keys(a.reg || {}).some(k => b.reg[k] < a.reg[k])) {
         warnings.push(`Changement de compteur ou de contrat détecté le ${b.date.split('-').reverse().join('/')}.`
           + (a.date === b.date ? '' : ` La consommation depuis le ${a.date.split('-').reverse().join('/')} est inconnue.`));
         continue;
@@ -207,8 +232,9 @@
       const from = toNum(a.date), to = toNum(b.date), n = to - from;
       if (n <= 0) continue;
       const dreg = a.reg && Object.fromEntries(Object.keys(a.reg).map(k => [k, b.reg[k] - a.reg[k]]));
+      const option = a.reg ? 'tempo' : a.hp !== undefined && a.hc !== undefined ? 'hphc' : 'base';
       if (n === 1) {
-        const o = { kwh: tot(b) - tot(a), gap: 1 };
+        const o = { kwh: tot(b) - tot(a), gap: 1, option };
         if (a.hp !== undefined && a.hc !== undefined) { o.hp = b.hp - a.hp; o.hc = b.hc - a.hc; }
         if (dreg) o.reg = dreg;
         days.set(from, o); continue;
@@ -218,7 +244,7 @@
       for (let d = from; d < to; d++) { const e = days.get(d); if (e && e.gap === 1) known += e.kwh; else unknown.push(d); }
       const total = tot(b) - tot(a), rest = Math.max(0, total - known) / (unknown.length || 1);
       const share = a.hp !== undefined && a.hc !== undefined && total > 0 ? (b.hc - a.hc) / total : null;
-      for (const d of unknown) days.set(d, { kwh: rest, gap: n, ...(share === null ? {} : { hp: rest * (1 - share), hc: rest * share }),
+      for (const d of unknown) days.set(d, { kwh: rest, gap: n, option, ...(share === null ? {} : { hp: rest * (1 - share), hc: rest * share }),
         ...(dreg && total > 0 ? { reg: Object.fromEntries(Object.entries(dreg).map(([k, v]) => [k, rest * v / total])) } : {}) });
     }
     if (!days.size) throw new Error('il faut au moins deux relevés à des dates différentes.');
@@ -229,36 +255,40 @@
       const k = (days.get(keys[i]).kwh + days.get(keys[i - 1]).kwh) / 2;
       for (let d = keys[i - 1] + 1; d < keys[i]; d++) { days.set(d, { kwh: k, gap: n + 1 }); filled.push(d); }
     }
-    if (filled.length) warnings.push('Jours absents du fichier, estimés d’après leurs voisins : ' + filled.map(d => toIso(d).split('-').reverse().join('/')).join(', ') + '.');
-    return { days, first: keys[0], last: keys[keys.length - 1], warnings, hourly: [...hourly.values()] };
+    const fr = d => toIso(d).split('-').reverse().join('/');
+    if (filled.length > 5) warnings.push(`${filled.length} jours absents du fichier entre le ${fr(filled[0])} et le ${fr(filled[filled.length - 1])}, estimés d’après leurs voisins.`);
+    else if (filled.length) warnings.push('Jours absents du fichier, estimés d’après leurs voisins : ' + filled.map(fr).join(', ') + '.');
+    const hourly = [];                                  // [date, heure, kWh] pour les graphiques
+    for (const [n, v] of [...slots].sort((a, b) => a[0] - b[0])) for (let h = 0; h < 24; h++) if (v[2 * h] !== null || v[2 * h + 1] !== null) hourly.push([toIso(n), h, (v[2 * h] || 0) + (v[2 * h + 1] || 0)]);
+    return { days, first: keys[0], last: keys[keys.length - 1], warnings, slots, hourly };
   }
 
-  // "22h-6h" ou "1h-7h, 12h-14h" -> heures creuses (heures pleines entières)
+  // "22h30-6h30", "1h-7h, 12h-14h", "HC (22H00-6H00)"... -> part en heures creuses (0 à 1) de chacune des 48 demi-heures, ou null
   function parseHours(txt) {
-    const set = new Set(), parts = String(txt).split(/[,;]/).map(s => s.trim()).filter(Boolean);
+    const parts = String(txt).replace(/(heures? creuses?|\bhc\b)\s*:?|[()]/gi, ' ').split(/[,;/+]|\bet\b/i).map(s => s.trim()).filter(Boolean);
     if (!parts.length) return null;
+    const min = new Uint8Array(1440), T = '(\\d{1,2})(?:\\s*[h:]\\s*(\\d{2})?)?', re = new RegExp(`^(?:de\\s+)?${T}\\s*(?:[-–—à]|a)\\s*${T}$`, 'i');
     for (const p of parts) {
-      const m = /^(\d{1,2})\s*h?\s*(?:00)?\s*[-àa]+\s*(\d{1,2})\s*h?\s*(?:00)?$/i.exec(p);
-      if (!m || +m[1] > 24 || +m[2] > 24 || +m[1] % 24 === +m[2] % 24) return null;
-      for (let h = +m[1] % 24; h !== +m[2] % 24; h = (h + 1) % 24) set.add(h);
+      const m = re.exec(p); if (!m) return null;
+      const [h1, m1, h2, m2] = [m[1], m[2], m[3], m[4]].map(x => +(x || 0)), from = h1 * 60 + m1, to = h2 * 60 + m2;
+      if (m1 > 59 || m2 > 59 || from > 1440 || to > 1440 || from % 1440 === to % 1440) return null;
+      for (let t = from % 1440; t !== to % 1440; t = (t + 1) % 1440) min[t] = 1;
     }
-    return set;
+    return Array.from({ length: 48 }, (_, i) => min.subarray(i * 30, i * 30 + 30).reduce((a, b) => a + b, 0) / 30);
   }
-  // Déduit heures pleines/creuses et couleurs Tempo des mesures horaires, pour les jours où l'index ne les donne pas.
+  // Déduit heures pleines/creuses et couleurs Tempo des mesures à la demi-heure, pour les jours où l'index ne les donne pas.
   // Un jour Tempo va de 6 h à 6 h : avant 6 h, c'est la couleur de la veille. HC Tempo : 22 h - 6 h.
   function enrichFromHourly(s, hcHours, colours) {
-    if (!s.hourly.length) return s;
-    const byDay = new Map();
-    for (const [iso, h, k] of s.hourly) { const d = toNum(iso); if (!byDay.has(d)) byDay.set(d, Array(24).fill(0)); byDay.get(d)[h] += k; }
+    if (!s.slots.size) return s;
     const days = new Map(s.days); let hp = 0, tempo = 0;
-    for (const [d, arr] of byDay) {
+    for (const [d, slots] of s.slots) {
       const e = days.get(d); if (!e) continue;
-      const sum = arr.reduce((a, b) => a + b, 0); if (!sum) continue;
+      const sum = slots.reduce((a, b) => a + b, 0); if (!sum) continue;
       const scale = e.kwh / sum, o = { ...e };
-      if (o.hp === undefined && hcHours) { o.hc = arr.reduce((a, k, h) => a + (hcHours.has(h) ? k : 0), 0) * scale; o.hp = e.kwh - o.hc; o.hpFromHours = true; hp++; }
+      if (o.hp === undefined && hcHours) { o.hc = slots.reduce((a, k, i) => a + k * hcHours[i], 0) * scale; o.hp = e.kwh - o.hc; o.hpFromHours = true; hp++; }
       if (!o.reg && colours) {
         const reg = {}; let ok = true;
-        arr.forEach((k, h) => { const c = colours[toIso(h < 6 ? d - 1 : d)]; if (!c) ok = false; else { const key = c + '_' + (h >= 22 || h < 6 ? 'hc' : 'hp'); reg[key] = (reg[key] || 0) + k * scale; } });
+        slots.forEach((k, i) => { const c = colours[toIso(i < 12 ? d - 1 : d)]; if (!c) ok = false; else { const key = c + '_' + (i >= 44 || i < 12 ? 'hc' : 'hp'); reg[key] = (reg[key] || 0) + k * scale; } });
         if (ok) { o.reg = reg; o.regFromHours = true; tempo++; }
       }
       days.set(d, o);
@@ -268,17 +298,22 @@
 
   // ---------- Agrégats ----------
   const YEAR_GAP = 62, MONTH_GAP = 31, MEASURED_GAP = 3;
+  // hcCover / regCover : part de la consommation située dans des tranches de 30 jours où au moins un jour sur deux a ses heures
+  // creuses / ses couleurs Tempo. Des trous dispersés ne gênent pas, une saison entière absente si.
+  // option = dernier contrat connu par l'index.
   function range(s, a, b) {
-    const o = { kwh: 0, hp: 0, hc: 0, split: 0, n: 0, missing: 0, maxGap: 0, from: a, to: b };
+    const o = { kwh: 0, hp: 0, hc: 0, split: 0, n: 0, nSplit: 0, missing: 0, maxGap: 0, option: null, from: a, to: b }, parts = [];
     for (let d = a; d <= b; d++) {
       const e = s.days.get(d); if (!e) { o.missing++; continue; }
+      const i = Math.floor((d - a) / 30), p = parts[i] || (parts[i] = { kwh: 0, n: 0, hc: 0, reg: 0 });
+      p.n++; p.kwh += e.kwh;
       o.n++; o.kwh += e.kwh; o.maxGap = Math.max(o.maxGap, e.gap);
-      if (e.hp !== undefined) { o.hp += e.hp; o.hc += e.hc; o.split += e.kwh; }
-      if (e.hp !== undefined && !e.hpFromHours) o.byIndex = true;
-      if (e.reg && !e.regFromHours) o.tempoByIndex = true;
-      if (e.reg) { o.reg = o.reg || {}; for (const k in e.reg) o.reg[k] = (o.reg[k] || 0) + e.reg[k]; }
+      if (e.hp !== undefined) { o.hp += e.hp; o.hc += e.hc; o.split += e.kwh; o.nSplit++; p.hc++; }
+      if (e.option) o.option = e.option;
+      if (e.reg) { p.reg++; o.reg = o.reg || {}; for (const k in e.reg) o.reg[k] = (o.reg[k] || 0) + e.reg[k]; }
     }
-    o.hcShare = o.split > 0 ? o.hc / o.split : null;
+    const cover = k => o.kwh > 0 ? parts.reduce((t, p) => t + (p[k] * 2 >= p.n ? p.kwh : 0), 0) / o.kwh : 0;
+    o.hcShare = o.split > 0 ? o.hc / o.split : null; o.hcCover = cover('hc'); o.regCover = cover('reg');
     return o;
   }
   function months(s) {
@@ -322,14 +357,19 @@
   function measured(s, from, to) { const o = []; for (let d = from; d <= to; d++) { const e = s.days.get(d); if (e && e.gap === 1) o.push({ d, kwh: e.kwh }); } return o; }
 
   // Coût de chaque option possible avec les données ; `want` force l'option si elle est calculable.
+  // Une option n'est calculable que si les heures creuses (et les couleurs) couvrent presque toute la période, ou si l'index prouve
+  // que c'est l'option souscrite ; dans ce dernier cas la répartition connue est étendue au reste (`extrapolated`).
+  const MIN_COVER = 0.9;
   function cost(r, p, want) {
-    const base = r.kwh * p.base, share = r.hcShare;
-    const o = { base, split: share !== null, avail: { base: true, hphc: share !== null, tempo: false } };
-    if (share !== null) {
+    const share = r.hcShare, hcOk = (r.hcCover ?? 1) >= MIN_COVER, regOk = hcOk && (r.regCover ?? 1) >= MIN_COVER;
+    const sold = k => !p.sold || p.sold.includes(k) || r.option === k;
+    const split = share !== null && (hcOk || r.option === 'hphc' || r.option === 'tempo');
+    const o = { base: r.kwh * p.base, split, avail: { base: true, hphc: split && sold('hphc'), tempo: false } };
+    if (split) {
       o.hphc = r.kwh * (1 - share) * p.hp + r.kwh * share * p.hc;
       o.by = { hphc: [r.kwh * (1 - share) * p.hp, r.kwh * share * p.hc], base: [r.kwh * (1 - share) * p.base, r.kwh * share * p.base] };
     }
-    if (share !== null && r.reg && p.tempo) {
+    if (split && r.reg && p.tempo && (regOk || r.option === 'tempo') && sold('tempo')) {
       const colours = {}; let t = { hp: 0, hc: 0 }, sum = 0;
       for (const k in r.reg) sum += r.reg[k];
       const scale = sum > 0 ? r.kwh / sum : 0;            // jours sans index : même répartition que les autres
@@ -340,14 +380,15 @@
       o.tempo = t.hp + t.hc; o.colours = colours; o.by.tempo = [t.hp, t.hc]; o.avail.tempo = true;
     }
     // Seul l'index dit quelle option est souscrite ; à défaut, on suppose les heures creuses quand on peut les calculer.
-    o.sure = !!(r.tempoByIndex || r.byIndex || share === null);
-    o.detected = r.tempoByIndex && o.avail.tempo ? 'tempo' : o.avail.hphc ? 'hphc' : 'base';
+    o.detected = r.option && o.avail[r.option] ? r.option : o.avail.hphc ? 'hphc' : 'base';
+    o.sure = r.option === o.detected;
     o.kind = want && o.avail[want] ? want : o.detected;
+    o.solid = { base: true, hphc: hcOk, tempo: regOk }; o.extrapolated = !o.solid[o.kind];
     o.total = o[o.kind];
     [o.hp, o.hc] = o.by ? o.by[o.kind] : [0, 0];
     return o;
   }
-  // Prix d'une puissance donnée, à partir de la réponse de l'API open-dpe.fr
+  // Prix d'une puissance donnée, à partir de la réponse de l'API open-dpe.fr. sold = options vendues à cette puissance.
   function tariff(api, kva) {
     const b = api.options.base, hc = api.options.heures_creuses;
     const p = { hp: hc.prix_kWh.HP, hc: hc.prix_kWh.HC, base: (b.prix_kWh_par_puissance || {})[kva] ?? b.prix_kWh,
@@ -357,6 +398,7 @@
       p.subTempo = t.abonnement.puissance_kVA[kva];
       p.tempo = Object.fromEntries(['bleu', 'blanc', 'rouge'].map(c => [c, { hp: t.prix_kWh[c].HP, hc: t.prix_kWh[c].HC }]));
     }
+    p.sold = [['base', p.subBase], ['hphc', p.subHc], ['tempo', p.subTempo]].filter(x => x[1] > 0).map(x => x[0]);
     if (!['hp', 'hc', 'base'].every(k => p[k] > 0)) throw new Error('tarifs illisibles');
     return p;
   }

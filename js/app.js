@@ -14,14 +14,17 @@
     set(k, v) { try { localStorage.setItem('linky.' + k, JSON.stringify(v)); return true; } catch { return false; } },
     del(k) { try { localStorage.removeItem('linky.' + k); } catch { /* stockage indisponible */ } }
   };
-  const FILES = 'files.v2';
-  const S = { files: [], series: null, tarif: globalThis.TARIF_EDF, kva: store.get('kva', 6), hcText: store.get('hc', '22h-6h'), tempoDays: null, raw: null, option: store.get('option', ''), custom: store.get('prices', {}), prices: null, city: store.get('city', null), temps: null, demo: false, calYear: null, hourView: null };
+  const FILES = 'files.v2', HC_DEFAUT = '22h-6h';
+  const TEMPO = ['bleu', 'blanc', 'rouge'].flatMap(c => ['hp', 'hc'].map(per => [`${c}_${per}`, c, per]));
+  const S = { files: [], series: null, tarif: globalThis.TARIF_EDF, kva: store.get('kva', 6), hcText: store.get('hc', HC_DEFAUT), tempoDays: null, raw: null, option: store.get('option', ''), custom: store.get('prices', {}), prices: null, city: store.get('city', null), temps: null, demo: false, calYear: null, hourView: null };
 
   // ---------- Prix ----------
   // Tarif EDF selon la puissance, puis valeurs saisies à la main par-dessus.
   function applyPrices() {
-    S.prices = { ...L.tariff(S.tarif, S.kva), ...S.custom };
-    for (const k of ['hp', 'hc', 'base']) $('p_' + k).value = S.prices[k];
+    const p = L.tariff(S.tarif, S.kva);
+    for (const k of ['hp', 'hc', 'base']) { if (S.custom[k]) p[k] = S.custom[k]; $('p_' + k).value = p[k]; }
+    if (p.tempo) for (const [k, c, per] of TEMPO) { if (S.custom[k]) p.tempo[c][per] = S.custom[k]; $('p_' + k).value = p.tempo[c][per]; }
+    S.prices = p;
     const custom = Object.keys(S.custom).length > 0;
     $('tarifInfo').textContent = custom ? 'Prix modifiés à la main.' : `Tarif Bleu EDF du ${S.tarif.date_tarif}, options Base, Heures creuses et Tempo.`;
     $('tarifReset').hidden = !custom;
@@ -42,9 +45,9 @@
     }
     if (added.length) {
       // Un nouvel export complète les précédents (les relevés en double sont ignorés).
-      const key = f => JSON.stringify([f.kind, f.readings, f.days]);
-      const files = S.demo ? [] : S.files, known = new Set(files.map(key));
-      const next = [...files, ...added.filter(f => !known.has(key(f)))];
+      const key = f => JSON.stringify([f.kind, f.readings || f.days.map(d => d[0]).sort()]);   // mêmes jours : le dernier déposé l'emporte de toute façon
+      const fresh = new Map(added.map(f => [key(f), f])), files = S.demo ? [] : S.files;
+      const next = [...files.filter(f => !fresh.has(key(f))), ...fresh.values()];   // la nouvelle lecture d'un même fichier remplace l'ancienne
       try {
         setData(next, false);
         if (!store.set(FILES, next)) errors.push('Les fichiers sont analysés mais trop gros pour être mémorisés : il faudra les redéposer à la prochaine visite.');
@@ -60,7 +63,7 @@
     if (!demo && S.city) loadTemps();
     if (!demo && S.raw.hourly.length) loadTempo();
   }
-  function enrich() { S.series = L.enrichFromHourly(S.raw, L.parseHours(S.hcText) || L.parseHours('22h-6h'), S.tempoDays); }
+  function enrich() { S.series = L.enrichFromHourly(S.raw, L.parseHours(S.hcText), S.tempoDays); }
   // Couleurs Tempo passées (api-couleur-tempo.fr), mémorisées : elles ne changent plus.
   async function loadTempo() {
     const raw = S.raw, known = store.get('tempo', {}), today = Math.floor(Date.now() / 86400000);
@@ -118,8 +121,10 @@
 
   // ---------- Rendu ----------
   function card(id) { const b = $(id); b.replaceChildren(); return b; }
+  const opened = new Set();                            // tableaux dépliés, à garder ouverts quand la page est redessinée
   function table(parent, title, head, rows) {
     const d = h('details', 'tbl', undefined, parent); h('summary', '', title, d);
+    d.open = opened.has(title); d.addEventListener('toggle', () => { if (d.open) opened.add(title); else opened.delete(title); });
     const w = h('div', 'scroll', undefined, d), t = h('table', '', undefined, w), tr = h('tr', '', undefined, h('thead', '', undefined, t));
     head.forEach(c => h('th', '', c, tr));
     const tb = h('tbody', '', undefined, t);
@@ -141,18 +146,21 @@
     $('notes').replaceChildren(...n.childNodes);
     $('reset').textContent = S.demo ? 'Quitter l’exemple' : 'Effacer mes données';
 
-    for (const op of $('option').options) if (op.value) { op.disabled = !c.avail[op.value]; op.textContent = OFFRES[op.value].name + (c.detected === op.value && c.sure ? ' (détectée)' : '') + (op.disabled ? ' : données insuffisantes' : ''); }
+    for (const op of $('option').options) if (op.value) { op.disabled = !c.avail[op.value]; op.textContent = OFFRES[op.value].name + (c.detected === op.value && c.sure ? ' (détectée)' : '') + (!op.disabled ? '' : S.prices.sold.includes(op.value) ? ' : données insuffisantes' : ` : non proposée en ${S.kva} kVA`); }
     $('option').options[0].textContent = (c.sure ? 'Automatique : ' : 'Par défaut : ') + OFFRES[c.detected].name;
     const fromH = s.hpFromHours > 0;
     $('hcWrap').hidden = !fromH;
-    $('hcHours').setAttribute('aria-invalid', String(!L.parseHours(S.hcText)));
-    $('hourNote').textContent = [fromH && `Heures creuses déduites de l’heure des mesures sur ${fmt(s.hpFromHours)} jours.`, s.tempoFromHours && `Couleurs Tempo d’après le calendrier publié (api-couleur-tempo.fr) sur ${fmt(s.tempoFromHours)} jours.`].filter(Boolean).join(' ');
+    $('tempoWrap').hidden = c.kind !== 'tempo';
+    $('hourNote').textContent = [fromH && `Heures creuses (${S.hcText}) déduites de l’heure des mesures sur ${fmt(s.hpFromHours)} jours.`, s.tempoFromHours && `Couleurs Tempo d’après le calendrier publié (api-couleur-tempo.fr) sur ${fmt(s.tempoFromHours)} jours.`,
+      recent.nSplit && !c.split && `Heures creuses connues sur ${fmt(recent.nSplit)} jours seulement : c’est trop peu pour calculer le coût des options Heures creuses et Tempo sur la période.`,
+      c.extrapolated && `La part des heures creuses${c.kind === 'tempo' ? ' et des couleurs Tempo' : ''} n’est connue que sur une partie de la période : la même est supposée le reste du temps, et les options ne sont pas comparées.`].filter(Boolean).join(' ');
     $('optionNote').hidden = !S.option || c.avail[S.option];
+    if (!$('optionNote').hidden) $('optionNote').textContent = S.prices.sold.includes(S.option) ? 'Option choisie impossible à calculer avec ces fichiers : il faut l’export des index.' : `L’option choisie n’est pas proposée en ${S.kva} kVA.`;
     renderKpis(recent, prev, c, meas, !!full);
     renderInsights(recent, prev, c, meas, heat, !!full);
     renderMonths(months); renderHeat(months); renderYears(yearsList, L.rolling(s)); renderSplit(months, recent, c, !!full);
     renderCalendar(s); renderWeek(s, recent); renderTemp(heat);
-    renderTable(months);
+    renderTable(months, c.kind);
   }
 
   function renderKpis(r, prev, c, meas, full) {
@@ -163,16 +171,18 @@
     tile(full ? '12 derniers mois' : 'Période analysée', fmt(r.kwh) + ' kWh', sub, 'hero');
     const sub12 = OFFRES[c.kind].sub(S.prices), en = c.total;
     tile('Coût de l’énergie', eur(en), full && sub12 ? `aux prix actuels, ${eur(en + sub12 * 12)} avec l’abonnement` : 'aux prix actuels, hors abonnement');
-    tile('Moyenne par jour', fmt(r.kwh / r.n, 1) + ' kWh', `${fmt((c.split ? c.total : c.base) / r.n, 2)} € par jour`);
+    tile('Moyenne par jour', fmt(r.kwh / r.n, 1) + ' kWh', `${fmt(c.total / r.n, 2)} € par jour`);
     if (c.split) tile('Part en heures creuses', fmt(r.hcShare * 100, 1) + ' %', `${fmt(r.kwh * r.hcShare)} kWh`);
     if (meas.length > 60) { const low = L.quantile(meas.map(m => m.kwh), 0.1); tile('Journée sobre', fmt(low, 1) + ' kWh', '10 % des jours sont en dessous'); }
   }
 
-  // Coût de chaque option, abonnement compris si on a une année entière.
+  // Coût de chaque option, abonnement compris si on a une année entière. Aucune comparaison si la répartition est extrapolée.
+  // mine = option souscrite : lue dans l'index ou choisie dans la liste, jamais supposée.
   function offers(c, full) {
-    return ['tempo', 'hphc', 'base'].filter(k => c.avail[k]).map(k => {
+    if (c.extrapolated) return [];
+    return ['tempo', 'hphc', 'base'].filter(k => c.avail[k] && c.solid[k]).map(k => {
       const energy = c[k], sub = OFFRES[k].sub(S.prices);
-      return { name: OFFRES[k].name, mine: c.kind === k, energy, sub: sub ? sub * 12 : null, v: energy + (full && sub ? sub * 12 : 0) };
+      return { name: OFFRES[k].name, mine: c.kind === k && (c.sure || S.option === k), energy, sub: sub ? sub * 12 : null, v: energy + (full && sub ? sub * 12 : 0) };
     });
   }
 
@@ -181,9 +191,10 @@
     const li = (strong, text) => { const x = h('li', '', undefined, ul); h('b', '', strong, x); x.append(' ' + text); };
     const o = offers(c, full), per = full ? 'par an' : 'sur la période';
     if (o.length > 1) {
-      const me = o.find(x => x.mine), best = o.filter(x => !x.mine).sort((a, z) => a.v - z.v)[0], d = best.v - me.v;
-      li(d >= 0 ? `Votre option ${me.name} est la moins chère : ${eur(d)} de moins ${per} que l’option ${best.name}.` : `L’option ${best.name} vous ferait économiser ${eur(-d)} ${per} par rapport à l’option ${me.name}.`,
-        'Aux prix actuels, à consommation identique' + (full ? ', abonnement compris.' : '.'));
+      const me = o.find(x => x.mine), [best, second] = o.filter(x => !x.mine).sort((a, z) => a.v - z.v), d = me ? best.v - me.v : second.v - best.v;
+      li(!me ? `L’option ${best.name} serait la moins chère : ${eur(d)} de moins ${per} que l’option ${second.name}.`
+        : d >= 0 ? `Votre option ${me.name} est la moins chère : ${eur(d)} de moins ${per} que l’option ${best.name}.` : `L’option ${best.name} vous ferait économiser ${eur(-d)} ${per} par rapport à l’option ${me.name}.`,
+        'Aux prix actuels, à consommation identique' + (full ? ', abonnement compris.' : '.') + (me ? '' : ' Vos fichiers ne disent pas quelle est votre option : choisissez-la plus haut.'));
     }
     if (c.kind === 'tempo') {
       const red = c.colours.rouge, days = [];
@@ -191,10 +202,10 @@
       if (red) li(`Les jours rouges pèsent ${eur(red.eur)}, soit ${fmt(red.eur / c.total * 100)} % du coût de l’énergie.`, `${fmt(red.kwh)} kWh consommés en rouge (${fmt(red.kwh / r.kwh * 100)} % du total), ${days.length} jours avec des heures pleines rouges.`);
     } else if (c.split) {
       const p = S.prices, be = L.breakEven(p);
-      li(`L’option Heures creuses est rentable au-delà de ${fmt(be * 100)} % de consommation en heures creuses.`, `Vous êtes à ${fmt(r.hcShare * 100)} %.`);
+      if (c.avail.hphc) li(`L’option Heures creuses est rentable au-delà de ${fmt(be * 100)} % de consommation en heures creuses.`, `Vous êtes à ${fmt(r.hcShare * 100)} %.`);
       if (c.kind === 'hphc') li(`Déplacer 1 kWh par jour en heures creuses rapporte ${eur(365 * (p.hp - p.hc))} par an.`, 'Lave-vaisselle, lave-linge et ballon d’eau chaude sont les premiers candidats.');
     }
-    if (heat && heat.fit) li(`Environ ${fmt(heat.fit.heatShare * 100)} % de la consommation dépend du froid.`, `Sous ${fmt(heat.fit.t0, 1)} °C dehors, chaque degré perdu ajoute ${fmt(heat.fit.slope, 1)} kWh par jour, soit ${fmt(heat.fit.slope * (c.split ? c.total : c.base) / r.kwh, 2)} €.`);
+    if (heat && heat.fit) li(`Environ ${fmt(heat.fit.heatShare * 100)} % de la consommation dépend du froid.`, `Sous ${fmt(heat.fit.t0, 1)} °C dehors, chaque degré perdu ajoute ${fmt(heat.fit.slope, 1)} kWh par jour, soit ${fmt(heat.fit.slope * c.total / r.kwh, 2)} €.`);
     if (heat && heat.adj != null) li(`À météo égale, vous consommez ${fmt(Math.abs(heat.adj) * 100, 1)} % ${heat.adj < 0 ? 'de moins' : 'de plus'} qu’avant.`, 'La comparaison tient compte de la température de chaque jour.');
     if (meas.length) {
       const m = meas.reduce((a, x) => x.kwh > a.kwh ? x : a);
@@ -281,9 +292,10 @@
       const g2 = h('div', 'two', undefined, b);
       for (const [t, k, u] of [['En kWh', 'kwh', 'kWh'], ['En euros', 'eur', '€']]) { const x = h('div', '', undefined, g2); h('h3', '', t, x); C.segmented(x, cl.map(y => ({ name: y[1], v: c.colours[y[0]][k], cls: y[2] })), u); }
     }
-    table(b, 'Comparer les options', ['Option', 'Énergie', 'Prix moyen du kWh', 'Abonnement', full ? 'Total par an' : 'Total hors abonnement'],
-      offers(c, full).map(o => [o.name + (o.mine ? ' (la vôtre)' : ''), eur(o.energy), fmt(o.energy / r.kwh, 4) + ' €', o.sub ? eur(o.sub) + ' par an' : '–', eur(o.v)]));
-    if (c.avail.tempo) h('p', 'muted', 'L’option Heures creuses est estimée en supposant les mêmes heures creuses que Tempo.', b);
+    const o = offers(c, full);
+    if (o.length > 1) table(b, 'Comparer les options', ['Option', 'Énergie', 'Prix moyen du kWh', 'Abonnement', full ? 'Total par an' : 'Total hors abonnement'],
+      o.map(o => [o.name + (o.mine ? ' (la vôtre)' : ''), eur(o.energy), fmt(o.energy / r.kwh, 4) + ' €', o.sub ? eur(o.sub) + ' par an' : '–', eur(o.v)]));
+    if (c.detected === 'tempo' && o.length > 1) h('p', 'muted', 'L’option Heures creuses est estimée en supposant les mêmes heures creuses que Tempo.', b);
   }
 
   function renderCalendar(s) {
@@ -377,11 +389,12 @@
     return [...m].sort((a, b) => a[0] - b[0]).map(([k, e]) => [`${k} à ${k + 3} °C`, fmt(e[1]), fmt(e[0] / e[1], 1)]);
   }
 
-  function renderTable(months) {
+  // Le coût de chaque mois est celui de l'option retenue pour toute la page ; vide si le mois ne permet pas de la calculer.
+  function renderTable(months, kind) {
     const b = card('data'), ST = { ok: 'mesuré', estimated: 'estimé', partial: 'incomplet', unknown: 'relevés trop espacés' };
-    table(b, 'Toutes les valeurs par mois', ['Mois', 'kWh', 'Heures pleines', 'Heures creuses', 'Coût', ''], [...months].reverse().map(m => {
-      const known = m.status !== 'unknown' && m.n, c = known ? L.cost(m, S.prices, S.option) : null, sp = known && m.split > m.kwh * 0.95;
-      return [cap(MOIS[m.m - 1]) + ' ' + m.y, known ? fmt(m.kwh) : '–', sp ? fmt(m.hp) : '–', sp ? fmt(m.hc) : '–', known ? eur(c.total) : '–', ST[m.status]];
+    table(b, 'Toutes les valeurs par mois', ['Mois', 'kWh', 'Heures pleines', 'Heures creuses', `Coût (option ${OFFRES[kind].name})`, ''], [...months].reverse().map(m => {
+      const known = m.status !== 'unknown' && m.n, c = known ? L.cost(m, S.prices, kind) : null, sp = known && m.split > m.kwh * 0.95;
+      return [cap(MOIS[m.m - 1]) + ' ' + m.y, known ? fmt(m.kwh) : '–', sp ? fmt(m.hp) : '–', sp ? fmt(m.hc) : '–', known && c.kind === kind ? eur(c.total) : '–', ST[m.status]];
     }));
     const btn = h('button', 'link', 'Télécharger la consommation par jour (CSV)', b); btn.type = 'button';
     btn.onclick = () => {
@@ -403,17 +416,25 @@
   addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('drag'); });
   addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('drag'); if (e.dataTransfer.files.length) loadFiles([...e.dataTransfer.files]); });
   $('demo').onclick = loadDemo; $('reset').onclick = reset;
-  for (const k of Object.keys(S.tarif.options.heures_creuses.abonnement.puissance_kVA)) { const o = h('option', '', k + ' kVA', $('kva')); o.value = k; }
+  for (const k of Object.keys(S.tarif.options.base.abonnement.puissance_kVA)) { const o = h('option', '', k + ' kVA', $('kva')); o.value = k; }
   $('kva').value = String(S.kva);
   if (!$('kva').value) { S.kva = 6; $('kva').value = '6'; }
+  if (!L.parseHours(S.hcText)) S.hcText = HC_DEFAUT;
   $('hcHours').value = S.hcText;
-  $('hcHours').addEventListener('change', () => { S.hcText = $('hcHours').value; if (L.parseHours(S.hcText)) store.set('hc', S.hcText); if (S.raw) { enrich(); render(); } });
+  $('hcHours').addEventListener('change', () => {
+    const v = $('hcHours').value.trim(), ok = !!L.parseHours(v);
+    $('hcHours').setAttribute('aria-invalid', String(!ok));
+    $('hcError').textContent = ok ? '' : `Plage non comprise, le calcul garde ${S.hcText}. Exemples : 22h30-6h30 ou 1h-7h, 12h-14h.`;
+    if (!ok) return;
+    S.hcText = v; store.set('hc', v); if (S.raw) { enrich(); render(); }
+  });
   $('option').value = S.option;
   $('option').addEventListener('change', () => { S.option = $('option').value; store.set('option', S.option); render(); });
   $('kva').addEventListener('change', () => { S.kva = +$('kva').value; store.set('kva', S.kva); applyPrices(); render(); });
   $('tarifReset').onclick = () => { S.custom = {}; store.del('prices'); applyPrices(); render(); };
+  for (const [k, c, per] of TEMPO) { const i = h('input', '', undefined, h('label', '', `${cap(c)} ${per.toUpperCase()} `, $('tempoWrap'))); i.id = 'p_' + k; i.type = 'number'; i.step = '0.0001'; i.min = '0'; }
   applyPrices();
-  for (const k of ['hp', 'hc', 'base']) {
+  for (const k of ['hp', 'hc', 'base', ...TEMPO.map(t => t[0])]) {
     const i = $('p_' + k);
     i.addEventListener('change', () => { const v = parseFloat(i.value); if (v > 0) { S.custom[k] = v; store.set('prices', S.custom); } applyPrices(); render(); });
   }

@@ -46,11 +46,13 @@
     <fieldset class="bar prices"><legend>Prix du kWh TTC, en €</legend>
       <label>Option <select id="option"><option value="">Automatique</option><option value="base">Base</option><option value="hphc">Heures creuses</option><option value="tempo">Tempo</option></select></label>
       <label>Puissance <select id="kva"></select></label>
-      <label id="hcWrap" hidden>Plage heures creuses <input id="hcHours" type="text" size="12" placeholder="22h-6h"></label>
-      <span id="optionNote" class="muted" hidden>Option choisie impossible à calculer avec ces fichiers : il faut l’export des index.</span>
+      <label id="hcWrap" hidden>Plage heures creuses <input id="hcHours" type="text" size="12" placeholder="22h30-6h30"></label>
+      <span id="hcError" class="err" role="alert"></span>
+      <span id="optionNote" class="muted" hidden></span>
       <label>Heures pleines <input id="p_hp" type="number" step="0.0001" min="0"></label>
       <label>Heures creuses <input id="p_hc" type="number" step="0.0001" min="0"></label>
       <label>Option Base <input id="p_base" type="number" step="0.0001" min="0"></label>
+      <div id="tempoWrap" class="bar" hidden><span>Tempo</span></div>
       <span id="tarifInfo" class="muted"></span><button id="tarifReset" class="link" type="button" hidden>Revenir au tarif EDF</button>
     </fieldset>
     <div id="notes" class="muted"></div><p id="hourNote" class="muted"></p>
